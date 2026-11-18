@@ -1,5 +1,7 @@
 @echo off
 setlocal
+rem never run a python.exe planted in the current folder (often the dropped video's folder)
+set NoDefaultCurrentDirectoryInExePath=1
 rem Drag-and-drop / SendTo entry point for video2ai.
 rem Drop one or more video files on this file (or use Send To) and it converts each.
 
@@ -16,7 +18,8 @@ if "%~1"=="" (
 if "%~1"=="" goto done
 echo.
 echo ============================================================
-echo  Converting: %~nx1
+rem quoted, so an ampersand or pipe in a file name is printed, not run
+echo  Converting: "%~nx1"
 echo ============================================================
 python "%~dp0video2ai.py" "%~1"
 shift

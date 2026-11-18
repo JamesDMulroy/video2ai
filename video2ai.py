@@ -24,7 +24,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -35,8 +34,24 @@ from pathlib import Path
 # small helpers
 # --------------------------------------------------------------------------- #
 
+def find_tool(name: str) -> str | None:
+    """Full path of a program on PATH. Only absolute PATH entries are searched, never the current
+    folder, so an ffmpeg.exe planted next to a downloaded video cannot run in place of the real one.
+    On Windows only .exe/.com files count (a .bat/.cmd re-parses its arguments through cmd.exe)."""
+    exts = (".exe", ".com") if os.name == "nt" else ("",)
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip().strip('"')
+        if not folder or not os.path.isabs(folder):
+            continue
+        for ext in exts:
+            cand = os.path.join(folder, name + ext)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return None
+
+
 TESSERACT_CANDIDATES = [
-    shutil.which("tesseract"),
+    find_tool("tesseract"),
     r"C:\Program Files\Tesseract-OCR\tesseract.exe",
     r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
 ]
@@ -50,8 +65,12 @@ def find_tesseract() -> str | None:
 
 
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+    """Run a program with an argument list (never a shell), resolved to its full path first."""
+    exe = cmd[0] if os.path.isabs(cmd[0]) else find_tool(cmd[0])
+    if not exe:
+        raise FileNotFoundError(f"{cmd[0]} not found on PATH")
     return subprocess.run(
-        cmd,
+        [exe, *cmd[1:]],
         stdout=kw.pop("stdout", subprocess.PIPE),
         stderr=kw.pop("stderr", subprocess.PIPE),
         text=True,
@@ -59,6 +78,19 @@ def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         **kw,
     )
+
+
+def safe_name(stem: str) -> str:
+    """A folder name made from a video's name: word characters, dots and dashes only, never "." or ".."
+    (a video named "...mp4" must not write its output into the folder above out/)."""
+    name = re.sub(r"[^\w.-]+", "_", stem).strip(".")
+    return name or "video"
+
+
+def reused_frame_ok(f: "Frame") -> bool:
+    """A frame entry read back from an existing index.json may name only this tool's own outputs."""
+    return (re.fullmatch(r"frames/\d{2,}-\d{2}-\d{2}\.jpg", f.file or "") is not None
+            and (f.ocr_file is None or re.fullmatch(r"ocr/\d{2,}-\d{2}-\d{2}\.txt", f.ocr_file) is not None))
 
 
 def ts(seconds: float, sep: str = ":") -> str:
@@ -93,14 +125,24 @@ def log(msg: str) -> None:
 # stage 1 - probe
 # --------------------------------------------------------------------------- #
 
+# Read the input as a local file only. A "video" can really be a playlist (HLS, concat, DASH) that
+# makes ffmpeg fetch URLs or pull other local files into the frames; neither is a video to decompose.
+INPUT_GUARD = ["-protocol_whitelist", "file"]
+REFUSED_FORMATS = {"hls", "applehttp", "concat", "ffconcat", "dash", "ffmetadata", "lavfi", "tty"}
+
+
 def probe(video: Path) -> dict:
     cp = run([
-        "ffprobe", "-v", "error", "-print_format", "json",
+        "ffprobe", "-v", "error", *INPUT_GUARD, "-print_format", "json",
         "-show_format", "-show_streams", str(video),
     ])
     if cp.returncode != 0:
         sys.exit(f"ffprobe failed: {cp.stderr.strip()}")
     data = json.loads(cp.stdout)
+    formats = set(str(data.get("format", {}).get("format_name", "")).split(","))
+    if formats & REFUSED_FORMATS:
+        sys.exit(f"refusing {video.name}: it is a {data['format']['format_name']} playlist or script, "
+                 "not a video file")
     v = next((s for s in data["streams"] if s["codec_type"] == "video"), None)
     a = next((s for s in data["streams"] if s["codec_type"] == "audio"), None)
     num, _, den = (v or {}).get("r_frame_rate", "0/1").partition("/")
@@ -140,7 +182,7 @@ class Segment:
 def extract_audio(video: Path, wav: Path) -> None:
     log(f"extracting audio -> {wav.name}")
     cp = run([
-        "ffmpeg", "-y", "-v", "error", "-i", str(video),
+        "ffmpeg", "-y", "-v", "error", *INPUT_GUARD, "-i", str(video),
         "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav),
     ])
     if cp.returncode != 0:
@@ -333,7 +375,7 @@ def detect_scene_times(video: Path, threshold: float) -> list[float]:
     """Single decode pass; returns timestamps where the picture changed a lot."""
     log(f"scanning for scene changes (threshold {threshold}) - one full decode pass")
     cp = run([
-        "ffmpeg", "-v", "info", "-i", str(video),
+        "ffmpeg", "-v", "info", *INPUT_GUARD, "-i", str(video),
         "-vf", f"select='gt(scene,{threshold})',showinfo",
         "-an", "-f", "null", "-",
     ])
@@ -385,7 +427,7 @@ def extract_frames(video: Path, times: list[tuple[float, str]], frames_dir: Path
         name = f"{ts_file(t)}.jpg"
         dest = frames_dir / name
         cp = run([
-            "ffmpeg", "-y", "-v", "error", "-ss", f"{t:.3f}", "-i", str(video),
+            "ffmpeg", "-y", "-v", "error", "-ss", f"{t:.3f}", *INPUT_GUARD, "-i", str(video),
             "-frames:v", "1", "-vf", f"scale={width}:-2:flags=lanczos",
             "-q:v", str(quality), str(dest),
         ])
@@ -676,11 +718,13 @@ def main() -> None:
     video = Path(args.video).expanduser().resolve()
     if not video.exists():
         sys.exit(f"no such file: {video}")
-    if not shutil.which("ffmpeg"):
-        sys.exit("ffmpeg not on PATH")
+    if not video.is_file():
+        sys.exit(f"not a file: {video}")
+    if not (find_tool("ffmpeg") and find_tool("ffprobe")):
+        sys.exit("ffmpeg and ffprobe must be on PATH")
 
     out = Path(args.out).resolve() if args.out else \
-        Path(__file__).resolve().parent / "out" / re.sub(r"[^\w.-]+", "_", video.stem)
+        Path(__file__).resolve().parent / "out" / safe_name(video.stem)
     out.mkdir(parents=True, exist_ok=True)
     log(f"source: {video}")
     log(f"output: {out}")
@@ -719,6 +763,8 @@ def main() -> None:
     idx = out / "index.json"
     if args.skip_frames and idx.exists():
         frames = [Frame(**f) for f in json.loads(idx.read_text(encoding="utf-8"))["frames"]]
+        if not all(reused_frame_ok(f) for f in frames):
+            sys.exit(f"{idx} names files outside frames/ and ocr/; delete it and run again")
         log(f"reusing existing {len(frames)} frames")
     elif not args.skip_frames:
         scenes = detect_scene_times(video, args.scene)
