@@ -69,12 +69,37 @@ You need Python 3.10 or newer and two programs on your PATH:
 Then the Python libraries:
 
 ```
-pip install faster-whisper pillow
+pip install -r requirements.txt
+```
+
+Alternatively, install with pipx to get a `video2ai` command:
+
+```
+pipx install git+https://git.bastionary.com/james/video2ai.git
+# or from the GitHub mirror:
+pipx install git+https://github.com/JamesDMulroy/video2ai.git
 ```
 
 The first run downloads the speech model (about 500 MB for the default `small.en`) and
-caches it. If you see `open() got an unexpected keyword argument 'metadata_errors'`, your
-`av` package is too new for faster-whisper: `pip install "av>=14,<17"`.
+caches it.
+
+## Troubleshooting
+
+- If you see `open() got an unexpected keyword argument 'metadata_errors'`, install a
+  compatible PyAV version: `pip install "av>=14,<17"`.
+- **tesseract not found:** install Tesseract, or use `--no-ocr`.
+- **out of memory:** use `--threads 2` or a smaller `--model`.
+
+## Tests
+
+Install the test dependencies and run the suite:
+
+```
+pip install pytest pillow
+python -m pytest tests -q
+```
+
+The ffmpeg tests skip when ffmpeg is not on PATH.
 
 ## Use it
 
@@ -101,12 +126,14 @@ PATH, and `video2ai-dragdrop.cmd` converts any videos you drop on it.
 | `--skip-frames` | | Transcript only; reuse frames already extracted |
 | `--skip-transcribe` | | Frames and OCR only |
 | `--no-ocr` | | Camera footage with no on-screen text |
+| `--ocr-lang CODE` | `eng` | On-screen text in other languages (install the matching Tesseract language data) |
 | `--no-sheet` | | Skip the storyboard sheets |
 | `--max-frames N` | `400` | Cap the number of frames |
 | `--width N` | `1568` | Frame width. Keep it: it is about what vision models keep before downscaling |
 | `--threads N` | half your cores | Lower it if memory is tight |
 | `--device cpu\|cuda\|auto` | `auto` | Uses an NVIDIA GPU when one is found (needs `pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12>=9,<10"`); any GPU error falls back to CPU |
 | `--out DIR` | `out/<name>` | Choose the output folder |
+| `--record-path` | off | Write the video's full path into `TIMELINE.md` and `index.json` (by default only its file name) |
 
 ## What you get
 

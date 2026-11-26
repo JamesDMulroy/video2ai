@@ -1,12 +1,28 @@
-"""Builds example visuals from REAL video2ai output (TIMELINE.md, frames/, ocr/, transcript.json). No invented text."""
-import json, re, subprocess, sys, os
+"""Build example visuals from real video2ai output (TIMELINE.md, frames/, ocr/, transcript.json).
+
+Requires ffmpeg with libvpx-vp9 and libx264 encoders. Usage:
+  python examples/make_visuals.py sbs OUTDIR STAMPS DEST TITLE
+  python examples/make_visuals.py walkthrough OUTDIR VIDEO START LENGTH SPEED DEST_PREFIX
+"""
+import json, re, subprocess, sys, os, shutil, tempfile
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-FD = "/usr/share/fonts/truetype/dejavu/"
 def F(sz, bold=False, mono=False):
-    n = ("DejaVuSansMono" if mono else "DejaVuSans") + ("-Bold" if bold else "") + ".ttf"
-    return ImageFont.truetype(FD + n, sz)
+    family = "DejaVuSansMono" if mono else "DejaVuSans"
+    names = [family + ("-Bold" if bold else "") + ".ttf"]
+    if bold:
+        names.append(family + "Bold.ttf")
+    names.extend(["arialbd.ttf" if bold else "arial.ttf", "consola.ttf"])
+    for name in names:
+        try:
+            return ImageFont.truetype(name, sz)
+        except OSError:
+            pass
+    try:
+        return ImageFont.load_default(size=sz)
+    except TypeError:
+        return ImageFont.load_default()
 
 BG=(15,17,22); PANEL=(26,29,38); INK=(236,238,244); MUTE=(150,158,175); ACC=(255,170,64); CYAN=(110,200,255); GRN=(130,220,150)
 
@@ -63,55 +79,72 @@ def sidebyside(outdir, stamps, dest, title):
 
 def walkthrough(outdir, src_video, start, length, speed, dest_prefix, fps=15):
     outdir=Path(outdir); ev=[e for e in parse_timeline(outdir/"TIMELINE.md") if start<=e["t"]<start+length]
-    tmp=Path("/work/wt_frames"); tmp.mkdir(exist_ok=True)
-    for f in tmp.glob("*.jpg"): f.unlink()
-    subprocess.run(["ffmpeg","-y","-v","error","-ss",str(start),"-t",str(length),"-i",src_video,"-vf",f"setpts=PTS/{speed},fps={fps},scale=640:360:flags=lanczos","-q:v","3",str(tmp/"%04d.jpg")],check=True)
-    n=len(list(tmp.glob("*.jpg"))); W,H=1280,720
-    # pre-layout timeline lines: (t, color, text)
-    lines=[]
-    mono=F(17,False,True); tmpd=ImageDraw.Draw(Image.new("RGB",(10,10)))
-    for e in ev:
-        if e["kind"]=="FRAME":
-            lines.append((e["t"],ACC,f"[{hms(e['t'])}] FRAME  {e['text'].split()[0].split('/')[-1]}"))
-            if e["ocr"]:
-                lines.append((e["t"],MUTE,"           SCREEN TEXT:"))
-                for o in e["ocr"][:4]:
-                    for w in wrap(tmpd,o,mono,590-30)[:1]: lines.append((e["t"],INK,"           "+w))
-        else:
-            ws=wrap(tmpd,e["text"],mono,540-19*10.4)
-            lines.append((e["t"],CYAN,f"[{hms(e['t'])}] SPEECH  {ws[0]}"))
-            for w in ws[1:]: lines.append((e["t"],CYAN,"                  "+w))
-    caps=[(0.0,"1  The tool watches the video"),(0.22,"2  Speech becomes text, with timestamps"),(0.5,"3  Words on screen are read (OCR)"),(0.78,"4  One timeline an AI can read")]
-    proc=subprocess.Popen(["ffmpeg","-y","-v","error","-f","image2pipe","-framerate",str(fps),"-i","-","-c:v","libvpx-vp9","-b:v","0","-crf","34","-pix_fmt","yuv420p","-row-mt","1","-threads","2",dest_prefix+".webm"],stdin=subprocess.PIPE)
-    first=None
-    for i in range(n):
-        clock=start+(i/fps)*speed
-        im=Image.new("RGB",(W,H),BG); d=ImageDraw.Draw(im)
-        d.rectangle([0,0,W,70],fill=(22,25,34)); d.text((24,16),"It turns a video into text and pictures an AI can read",font=F(32,True),fill=INK)
-        v=Image.open(tmp/f"{i+1:04d}.jpg"); im.paste(v,(24,100))
-        d.rectangle([24,100,24+640,100+360],outline=(60,66,84),width=2)
-        d.text((24,468),"THE VIDEO  (NASA, public domain, shown at 2x)",font=F(15,True),fill=MUTE)
-        d.rounded_rectangle([24+500,100+8,24+632,100+44],radius=8,fill=(0,0,0)); d.text((24+512,100+13),hms(clock),font=F(22,True,True),fill=ACC)
-        frac=i/n; cap=[c for c in caps if frac>=c[0]][-1][1]
-        d.rounded_rectangle([24,520,664,590],radius=10,fill=PANEL); d.text((44,540),cap,font=F(25,True),fill=GRN)
-        d.text((24,610),"Real output of video2ai: the right side is the tool's own",font=F(17),fill=MUTE); d.text((24,634),"TIMELINE.md, revealed as the video reaches each line.",font=F(17),fill=MUTE)
-        d.text((24,676),"video2ai is MIT licensed and runs on your own machine",font=F(15),fill=(95,102,120))
-        # timeline pane
-        px=690; d.rectangle([px,100,W-24,H-24],fill=(10,12,16),outline=(60,66,84),width=2)
-        d.text((px+16,108),"TIMELINE.md",font=F(18,True),fill=ACC)
-        vis=[l for l in lines if l[0]<=clock]
-        maxl=(H-24-140)//24
-        for k,(t,col,txt) in enumerate(vis[-maxl:]):
-            d.text((px+16,140+k*24),txt,font=mono,fill=col)
-        if first is None: first=im.copy()
-        buf=__import__("io").BytesIO(); im.save(buf,"JPEG",quality=92); proc.stdin.write(buf.getvalue())
-    proc.stdin.close(); proc.wait()
-    first.save(dest_prefix+"-poster.png")
-    # mp4 fallback
-    subprocess.run(["ffmpeg","-y","-v","error","-i",dest_prefix+".webm","-c:v","libx264","-crf","24","-pix_fmt","yuv420p","-movflags","+faststart",dest_prefix+".mp4"],check=True)
-    print("walkthrough frames",n)
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise SystemExit("ffmpeg is required but was not found on PATH")
+    with tempfile.TemporaryDirectory() as scratch:
+        tmp=Path(scratch)
+        subprocess.run([ffmpeg,"-y","-v","error","-ss",str(start),"-t",str(length),"-i",src_video,"-vf",f"setpts=PTS/{speed},fps={fps},scale=640:360:flags=lanczos","-q:v","3",str(tmp/"%04d.jpg")],check=True)
+        n=len(list(tmp.glob("*.jpg"))); W,H=1280,720
+        # pre-layout timeline lines: (t, color, text)
+        lines=[]
+        mono=F(17,False,True); tmpd=ImageDraw.Draw(Image.new("RGB",(10,10)))
+        for e in ev:
+            if e["kind"]=="FRAME":
+                lines.append((e["t"],ACC,f"[{hms(e['t'])}] FRAME  {e['text'].split()[0].split('/')[-1]}"))
+                if e["ocr"]:
+                    lines.append((e["t"],MUTE,"           SCREEN TEXT:"))
+                    for o in e["ocr"][:4]:
+                        for w in wrap(tmpd,o,mono,590-30)[:1]: lines.append((e["t"],INK,"           "+w))
+            else:
+                ws=wrap(tmpd,e["text"],mono,540-19*10.4)
+                lines.append((e["t"],CYAN,f"[{hms(e['t'])}] SPEECH  {ws[0]}"))
+                for w in ws[1:]: lines.append((e["t"],CYAN,"                  "+w))
+        caps=[(0.0,"1  The tool watches the video"),(0.22,"2  Speech becomes text, with timestamps"),(0.5,"3  Words on screen are read (OCR)"),(0.78,"4  One timeline an AI can read")]
+        proc=subprocess.Popen([ffmpeg,"-y","-v","error","-f","image2pipe","-framerate",str(fps),"-i","-","-c:v","libvpx-vp9","-b:v","0","-crf","34","-pix_fmt","yuv420p","-row-mt","1","-threads","2",dest_prefix+".webm"],stdin=subprocess.PIPE)
+        first=None
+        try:
+          for i in range(n):
+            clock=start+(i/fps)*speed
+            im=Image.new("RGB",(W,H),BG); d=ImageDraw.Draw(im)
+            d.rectangle([0,0,W,70],fill=(22,25,34)); d.text((24,16),"It turns a video into text and pictures an AI can read",font=F(32,True),fill=INK)
+            v=Image.open(tmp/f"{i+1:04d}.jpg"); im.paste(v,(24,100))
+            d.rectangle([24,100,24+640,100+360],outline=(60,66,84),width=2)
+            d.text((24,468),"THE VIDEO  (NASA, public domain, shown at 2x)",font=F(15,True),fill=MUTE)
+            d.rounded_rectangle([24+500,100+8,24+632,100+44],radius=8,fill=(0,0,0)); d.text((24+512,100+13),hms(clock),font=F(22,True,True),fill=ACC)
+            frac=i/n; cap=[c for c in caps if frac>=c[0]][-1][1]
+            d.rounded_rectangle([24,520,664,590],radius=10,fill=PANEL); d.text((44,540),cap,font=F(25,True),fill=GRN)
+            d.text((24,610),"Real output of video2ai: the right side is the tool's own",font=F(17),fill=MUTE); d.text((24,634),"TIMELINE.md, revealed as the video reaches each line.",font=F(17),fill=MUTE)
+            d.text((24,676),"video2ai is MIT licensed and runs on your own machine",font=F(15),fill=(95,102,120))
+            # timeline pane
+            px=690; d.rectangle([px,100,W-24,H-24],fill=(10,12,16),outline=(60,66,84),width=2)
+            d.text((px+16,108),"TIMELINE.md",font=F(18,True),fill=ACC)
+            vis=[l for l in lines if l[0]<=clock]
+            maxl=(H-24-140)//24
+            for k,(t,col,txt) in enumerate(vis[-maxl:]):
+                d.text((px+16,140+k*24),txt,font=mono,fill=col)
+            if first is None: first=im.copy()
+            buf=__import__("io").BytesIO(); im.save(buf,"JPEG",quality=92); proc.stdin.write(buf.getvalue())
+          proc.stdin.close()
+          proc.wait()
+        except BaseException:
+          if proc.stdin and not proc.stdin.closed:
+              proc.stdin.close()
+          proc.kill()
+          proc.wait()
+          raise
+        first.save(dest_prefix+"-poster.png")
+        # mp4 fallback
+        subprocess.run([ffmpeg,"-y","-v","error","-i",dest_prefix+".webm","-c:v","libx264","-crf","24","-pix_fmt","yuv420p","-movflags","+faststart",dest_prefix+".mp4"],check=True)
+        print("walkthrough frames",n)
+
+def main(argv):
+    if not argv:
+        raise SystemExit("usage: make_visuals.py sbs OUTDIR STAMPS DEST TITLE | walkthrough OUTDIR VIDEO START LENGTH SPEED DEST_PREFIX")
+    cmd=argv[0]
+    if cmd=="sbs": sidebyside(argv[1],[float(x) for x in argv[2].split(",")],argv[3],argv[4])
+    elif cmd=="walkthrough": walkthrough(argv[1],argv[2],float(argv[3]),float(argv[4]),float(argv[5]),argv[6])
+    else: raise SystemExit(f"unknown command: {cmd}")
 
 if __name__=="__main__":
-    cmd=sys.argv[1]
-    if cmd=="sbs": sidebyside(sys.argv[2],[float(x) for x in sys.argv[3].split(",")],sys.argv[4],sys.argv[5])
-    else: walkthrough(sys.argv[2],sys.argv[3],float(sys.argv[4]),float(sys.argv[5]),float(sys.argv[6]),sys.argv[7])
+    main(sys.argv[1:])
