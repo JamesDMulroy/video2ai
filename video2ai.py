@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -131,7 +132,7 @@ INPUT_GUARD = ["-protocol_whitelist", "file"]
 REFUSED_FORMATS = {"hls", "applehttp", "concat", "ffconcat", "dash", "ffmetadata", "lavfi", "tty"}
 
 
-def probe(video: Path) -> dict:
+def probe(video: Path, record_path: bool = False) -> dict:
     cp = run([
         "ffprobe", "-v", "error", *INPUT_GUARD, "-print_format", "json",
         "-show_format", "-show_streams", str(video),
@@ -148,7 +149,7 @@ def probe(video: Path) -> dict:
     num, _, den = (v or {}).get("r_frame_rate", "0/1").partition("/")
     fps = float(num) / float(den) if den and float(den) else 0.0
     return {
-        "path": str(video),
+        "path": str(video) if record_path else video.name,
         "name": video.name,
         "duration_s": float(data["format"]["duration"]),
         "size_bytes": int(data["format"]["size"]),
@@ -226,10 +227,11 @@ def load_model(model_name: str, device: str, compute: str, threads: int):
             if "malloc" not in str(e).lower() and "memory" not in str(e).lower():
                 raise
             log(f"  '{name}' could not allocate ({str(e).strip()[:80]}) - stepping down")
+    free = free_commit_gb()
     raise SystemExit(
         f"could not load any whisper model - machine is out of memory.\n"
         f"last error: {last_err}\n"
-        f"free commit: {free_commit_gb():.1f} GB" if free_commit_gb() else str(last_err))
+        f"free commit: {free:.1f} GB" if free else str(last_err))
 
 
 def enable_cuda_dlls() -> None:
@@ -385,8 +387,10 @@ def detect_scene_times(video: Path, threshold: float) -> list[float]:
 
 
 def build_frame_times(duration: float, scenes: list[float], interval: float,
-                      min_gap: float, max_frames: int) -> list[tuple[float, str]]:
+                      min_gap: float, max_frames: int) -> tuple[list[tuple[float, str]], bool]:
     """Scene changes (high value) + a fixed grid (guarantees coverage)."""
+    if interval <= 0 or max_frames < 1:
+        raise ValueError("interval must be > 0 and max_frames must be >= 1")
     cand: list[tuple[float, str]] = [(t, "scene") for t in scenes]
     t = 0.0
     while t < duration:
@@ -402,11 +406,12 @@ def build_frame_times(duration: float, scenes: list[float], interval: float,
             continue
         kept.append((tt, why))
 
-    if len(kept) > max_frames:
+    capped = len(kept) > max_frames
+    if capped:
         step = len(kept) / max_frames
         kept = [kept[int(i * step)] for i in range(max_frames)]
         log(f"  capped to {max_frames} frames (--max-frames)")
-    return kept
+    return kept, capped
 
 
 def extract_frames(video: Path, times: list[tuple[float, str]], frames_dir: Path,
@@ -499,7 +504,7 @@ def clean_ocr(raw: str) -> str:
     return "\n".join(out)
 
 
-def ocr_frames(frames: list[Frame], out_dir: Path, tesseract: str,
+def ocr_frames(frames: list[Frame], out_dir: Path, tesseract: str, lang: str,
                psm: int = 6) -> None:
     ocr_dir = out_dir / "ocr"
     ocr_dir.mkdir(parents=True, exist_ok=True)
@@ -507,7 +512,7 @@ def ocr_frames(frames: list[Frame], out_dir: Path, tesseract: str,
     for i, f in enumerate(frames, 1):
         img = out_dir / f.file
         stem = Path(f.file).stem
-        cp = run([tesseract, str(img), "stdout", "--psm", str(psm), "-l", "eng"])
+        cp = run([tesseract, str(img), "stdout", "--psm", str(psm), "-l", lang])
         text = clean_ocr(cp.stdout or "")
         if text:
             (ocr_dir / f"{stem}.txt").write_text(text, encoding="utf-8")
@@ -582,7 +587,8 @@ def storyboard(frames: list[Frame], out_dir: Path, cols: int = 4, rows: int = 4,
 
 def write_timeline(out_dir: Path, info: dict, segs: list[Segment],
                    frames: list[Frame], sheets: list[str],
-                   ocr_cap: int) -> None:
+                   ocr_cap: int, capped: bool = False, max_frames: int = 400,
+                   spacing: float = 0.0, interval: float = 15.0) -> None:
     events: list[tuple[float, int, str]] = []
 
     for f in frames:
@@ -609,8 +615,9 @@ def write_timeline(out_dir: Path, info: dict, segs: list[Segment],
         f"- {len(segs)} speech segments, {len(frames)} frames, "
         f"{sum(1 for f in frames if f.ocr_chars)} frames with on-screen text",
         "",
-        "One chronological stream. `SPEECH` is what was said, `FRAME` is a still you can "
-        "open with the Read tool, `SCREEN TEXT` is OCR of that still.",
+        "One chronological stream. `SPEECH` is what was said, `FRAME` is a still image you "
+        "can open in any image viewer or give to an AI that reads images, `SCREEN TEXT` is "
+        "OCR of that still.",
         "",
     ]
     if sheets:
@@ -619,6 +626,8 @@ def write_timeline(out_dir: Path, info: dict, segs: list[Segment],
         head.append("")
     head.append("---")
     head.append("")
+    if capped:
+        head.insert(5, f"- Frames were capped at {max_frames} (--max-frames), so they are about {spacing:.1f}s apart on average; raise --max-frames for full {interval:g}s coverage.")
 
     body = ["```"]
     for _, _, text in events:
@@ -661,7 +670,7 @@ text and stills, with timestamps as the shared key.
 - To answer *what did it look like at 14:32*: open `frames/00-14-32.jpg`, or the
   nearest timestamp in `index.json`.
 - Frames are sampled at scene changes plus a fixed {interval}s grid, then
-  near-identical neighbours are dropped. Nothing over {interval}s is unrepresented.
+  near-identical neighbours are dropped. {coverage_note}
 
 ## Regenerate / adjust
 
@@ -675,11 +684,56 @@ python video2ai.py "{src}" --interval 10 --scene 0.08 --model medium.en
 # main
 # --------------------------------------------------------------------------- #
 
+def default_out_root() -> Path:
+    """The checkout folder when run from one, else the current folder (pip or pipx install)."""
+    here = Path(__file__).resolve().parent
+    return here if (here / "video2ai.cmd").exists() else Path.cwd()
+
+
+def validate_args(args: argparse.Namespace) -> str | None:
+    checks = [
+        (not math.isfinite(args.interval) or args.interval <= 0,
+         "--interval must be finite and greater than 0"),
+        (args.min_gap < 0, "--min-gap must be at least 0"),
+        (args.max_frames < 1, "--max-frames must be at least 1"),
+        (not math.isfinite(args.scene) or not 0 <= args.scene <= 1,
+         "--scene must be finite and between 0 and 1"),
+        (not 16 <= args.width <= 7680, "--width must be between 16 and 7680"),
+        (not 2 <= args.quality <= 31, "--quality must be between 2 and 31"),
+        (args.threads < 1, "--threads must be at least 1"),
+        (not 0 <= args.dedupe <= 256, "--dedupe must be between 0 and 256"),
+        (args.ocr_cap < 0, "--ocr-cap must be at least 0"),
+        (not re.fullmatch(r"[A-Za-z0-9_+]{1,64}", args.ocr_lang),
+         "--ocr-lang must contain only letters, digits, underscores, or plus signs"),
+    ]
+    return next((message for invalid, message in checks if invalid), None)
+
+
+def transcribe_to_files(video: Path, out: Path, args: argparse.Namespace,
+                        info: dict) -> tuple[list[Segment], dict]:
+    wav = out / "audio16k.wav"
+    try:
+        if not wav.exists():
+            extract_audio(video, wav)
+        dev = args.device
+        if dev == "auto":
+            dev = "cuda" if cuda_available() else "cpu"
+        segs, tmeta = transcribe(wav, args.model, dev, args.lang, args.threads)
+        tmeta["source_name"] = info["name"]
+        write_transcript_files(segs, out, tmeta)
+        return segs, tmeta
+    finally:
+        if not args.keep_wav:
+            wav.unlink(missing_ok=True)
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description="Turn a video into text + stills an LLM can read.")
     ap.add_argument("video")
-    ap.add_argument("--out", help="output dir (default: out/<video name> next to video2ai.py)")
+    ap.add_argument("--record-path", action="store_true",
+                    help="write the video's full path into TIMELINE.md and index.json; by default only its file name")
+    ap.add_argument("--out", help="output dir (default: out/<video name> next to video2ai.py, or in the "
+                         "current folder when installed with pip or pipx)")
     ap.add_argument("--model", default="small.en",
                     help="whisper model: tiny.en, base.en, small.en, medium.en, "
                          "large-v3 (default small.en)")
@@ -687,6 +741,8 @@ def main() -> None:
                     help="auto = GPU when ctranslate2 sees one, else cpu; cuda falls "
                          "back to cpu on any CUDA error")
     ap.add_argument("--lang", default=None, help="force language, e.g. en")
+    ap.add_argument("--ocr-lang", default="eng",
+                    help="Tesseract language code(s), e.g. eng, deu, eng+fra; the language data must be installed")
     ap.add_argument("--threads", type=int, default=max(2, (os.cpu_count() or 4) // 2),
                     help="CPU threads for transcription. MKL scratch memory scales "
                          "with this - lower it on a memory-starved box")
@@ -714,6 +770,9 @@ def main() -> None:
     ap.add_argument("--skip-frames", action="store_true")
     ap.add_argument("--keep-wav", action="store_true")
     args = ap.parse_args()
+    msg = validate_args(args)
+    if msg:
+        ap.error(msg)
 
     video = Path(args.video).expanduser().resolve()
     if not video.exists():
@@ -724,12 +783,12 @@ def main() -> None:
         sys.exit("ffmpeg and ffprobe must be on PATH")
 
     out = Path(args.out).resolve() if args.out else \
-        Path(__file__).resolve().parent / "out" / safe_name(video.stem)
+        default_out_root() / "out" / safe_name(video.stem)
     out.mkdir(parents=True, exist_ok=True)
     log(f"source: {video}")
     log(f"output: {out}")
 
-    info = probe(video)
+    info = probe(video, record_path=args.record_path)
     log(f"{ts(info['duration_s'])}, {info['video']['width']}x{info['video']['height']} "
         f"@ {info['video']['fps']}fps, audio={'yes' if info['has_audio'] else 'NO'}")
 
@@ -743,23 +802,15 @@ def main() -> None:
         segs = [Segment(**s) for s in d["segments"]]
         log(f"reusing existing transcript ({len(segs)} segments)")
     elif info["has_audio"] and not args.skip_transcribe:
-        wav = out / "audio16k.wav"
-        if not wav.exists():
-            extract_audio(video, wav)
-        dev = args.device
-        if dev == "auto":
-            dev = "cuda" if cuda_available() else "cpu"
-        segs, tmeta = transcribe(wav, args.model, dev, args.lang, args.threads)
-        tmeta["source_name"] = info["name"]
-        write_transcript_files(segs, out, tmeta)
-        if not args.keep_wav:
-            wav.unlink(missing_ok=True)
+        segs, tmeta = transcribe_to_files(video, out, args, info)
     else:
         log("no audio track - skipping transcription")
 
     # ---- frames
     frames: list[Frame] = []
     sheets: list[str] = []
+    frames_capped = False
+    effective_spacing_s = 0.0
     idx = out / "index.json"
     if args.skip_frames and idx.exists():
         frames = [Frame(**f) for f in json.loads(idx.read_text(encoding="utf-8"))["frames"]]
@@ -768,13 +819,14 @@ def main() -> None:
         log(f"reusing existing {len(frames)} frames")
     elif not args.skip_frames:
         scenes = detect_scene_times(video, args.scene)
-        times = build_frame_times(info["duration_s"], scenes, args.interval,
-                                  args.min_gap, args.max_frames)
+        times, frames_capped = build_frame_times(info["duration_s"], scenes, args.interval,
+                                                 args.min_gap, args.max_frames)
+        effective_spacing_s = round(info["duration_s"] / len(times), 1) if times else 0.0
         frames = extract_frames(video, times, out / "frames", args.width,
                                 args.quality, args.dedupe, args.interval)
         tess = None if args.no_ocr else find_tesseract()
         if tess:
-            ocr_frames(frames, out, tess)
+            ocr_frames(frames, out, tess, args.ocr_lang)
         elif not args.no_ocr:
             log("WARNING tesseract not found - skipping OCR "
                 "(winget install tesseract-ocr.tesseract)")
@@ -789,15 +841,21 @@ def main() -> None:
         "frames": [asdict(f) for f in frames],
         "storyboard": sheets,
         "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "settings": {k: v for k, v in vars(args).items() if k != "video"},
+        "settings": {**{k: v for k, v in vars(args).items()
+                        if k != "video" and (k != "out" or args.record_path)},
+                     "frames_capped": frames_capped,
+                     "effective_spacing_s": effective_spacing_s},
     }, indent=2), encoding="utf-8")
 
-    write_timeline(out, info, segs, frames, sheets, args.ocr_cap)
+    write_timeline(out, info, segs, frames, sheets, args.ocr_cap,
+                   frames_capped, args.max_frames, effective_spacing_s, args.interval)
 
     tl_kb = max(1, (out / "TIMELINE.md").stat().st_size // 1024)
     (out / "README.md").write_text(README.format(
         name=info["name"], nsheets=len(sheets), nframes=len(frames),
         width=args.width, tl_kb=tl_kb, interval=int(args.interval),
+        coverage_note=(f"Frames were capped at {args.max_frames} (--max-frames), so they are about {effective_spacing_s:.1f}s apart on average; raise --max-frames for full {args.interval:g}s coverage."
+                       if frames_capped else f"Nothing over {int(args.interval)}s is unrepresented."),
         src=video.name,
     ), encoding="utf-8")
 

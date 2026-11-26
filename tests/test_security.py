@@ -1,6 +1,7 @@
 """Security checks for video2ai: no tool from the current folder, safe output names, playlists refused,
 reused index entries confined to the tool's own outputs. Run: python -m pytest tests"""
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -86,3 +87,17 @@ def test_end_to_end_on_a_generated_video(tmp_path):
                           capture_output=True, text=True, creationflags=NO_WINDOW, timeout=300)
     assert done.returncode == 0, done.stderr
     assert (out / "TIMELINE.md").exists() and list((out / "frames").glob("*.jpg"))
+    timeline = (out / "TIMELINE.md").read_text(encoding="utf-8")
+    index_text = (out / "index.json").read_text(encoding="utf-8")
+    assert str(tmp_path) not in timeline
+    assert str(tmp_path) not in index_text
+    assert "Read tool" not in timeline
+    assert json.loads(index_text)["source"]["path"] == video.name
+    assert "out" not in json.loads(index_text)["settings"]
+
+    record_out = tmp_path / "record-path-out"
+    recorded = subprocess.run([sys.executable, "-I", str(ROOT / "video2ai.py"), str(video), "--out", str(record_out),
+                               "--no-ocr", "--interval", "1", "--min-gap", "0.5", "--record-path"],
+                              capture_output=True, text=True, creationflags=NO_WINDOW, timeout=300)
+    assert recorded.returncode == 0, recorded.stderr
+    assert json.loads((record_out / "index.json").read_text(encoding="utf-8"))["source"]["path"] == str(video)
