@@ -22,3 +22,4 @@ python -m pytest tests -q
 - Do not use a shell to launch programs.
 - Validate new flags in `validate_args`.
 - Do not put personal paths in code or examples.
+- Report security problems privately as described in `SECURITY.md`, never in a public issue.
