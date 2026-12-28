@@ -18,4 +18,4 @@ The only network use is downloading the speech model from Hugging Face on first 
 
 ## Reporting
 
-Report privately to https://jamesmulroy.com, or use GitHub private vulnerability reporting on github.com/JamesDMulroy/video2ai.
+Report privately with GitHub private vulnerability reporting on github.com/JamesDMulroy/video2ai.
